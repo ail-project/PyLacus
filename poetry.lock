@@ -1708,4 +1708,4 @@ docs = ["sphinx"]
 [metadata]
 lock-version = "2.1"
 python-versions = ">=3.11,<3.16"
-content-hash = "1cd419385dc25b86cf05b94dbf9d4c994efa2fa1fd27b1c7b172bd934135ad31"
+content-hash = "85e227930d207846b2549da8e12caf2ea66920deca55042055bd6c742f9a247f"
