@@ -20,7 +20,7 @@ from urllib.parse import parse_qs, urlsplit
 import requests
 from pydantic import ValidationError
 
-from pylacus import CaptureStatus, InteractiveError, PyLacus
+from pylacus import CaptureStatus, InteractiveCapture, InteractiveError, PyLacus
 from pylacus.api import BROWSER
 
 SVG = b'<svg xmlns="http://www.w3.org/2000/svg" width="160" height="60"><rect width="160" height="60" fill="blue"/></svg>'
@@ -142,139 +142,183 @@ class LiveTest(unittest.TestCase):
         self.client = PyLacus(self.api)
         self.addCleanup(self.client.session.close)
 
-    def open_session(self, lifetime: int = 60, *, path: str = '', device: str | None = None,
-                     javascript: bool = False) -> str:
-        client = self.client
-        uid = client.enqueue(url=self.url + path, interactive=True, java_script_enabled=javascript, device_name=device,
-                             general_timeout_in_sec=lifetime, browser=cast(BROWSER, os.environ.get('LACUS_BROWSER', 'chromium')))
+    def session(self, lifetime: int | None = None, *, path: str = '', device: str | None = None,
+                javascript: bool = False) -> InteractiveCapture:
+        capture = self.client.interactive_capture(
+            url=self.url + path, java_script_enabled=javascript, device_name=device,
+            general_timeout_in_sec=lifetime, browser=cast(BROWSER, os.environ.get('LACUS_BROWSER', 'chromium')))
 
         def close() -> None:
-            if client.interactive_status(uid)['status'] in {'starting', 'ready'}:
-                client.abort(uid, wait=False)
+            if not capture.closed and capture.status()['status'] in {'starting', 'ready'}:
+                capture.abort(wait=False)
         self.addCleanup(close)
-        client.wait_until_ready(uid, timeout=20)
-        return uid
+        return capture
 
     def test_hidpi_image_points(self) -> None:
         devices = {'chromium': 'Desktop Chrome HiDPI', 'firefox': 'Desktop Firefox HiDPI', 'webkit': 'Desktop Safari'}
         device = devices[os.environ.get('LACUS_BROWSER', 'chromium')]
-        uid = self.open_session(path='image', device=device, javascript=True)
-        c = self.client
-        # The source, CSS size and device pixel size are all different.
-        self.assertEqual(c.get_image(uid, '#image'), SVG)
-        png = c.screenshot_element(uid, '#image')
-        self.assertEqual(struct.unpack('>II', png[16:24]), (248, 98))
-        points = [[11, 12], [219, 82]]
-        for x, y in points:
-            c.click(uid, '#image', x=x, y=y)
-        self.assertEqual(json.loads(c.get_text(uid, '#points')), [2, points])
-        c.abort(uid)
+        with self.session(path='image', device=device, javascript=True) as capture:
+            # The source, CSS size and device pixel size are all different.
+            self.assertEqual(capture.get_image('#image'), SVG)
+            png = capture.screenshot_element('#image')
+            self.assertEqual(struct.unpack('>II', png[16:24]), (248, 98))
+            points = [[11, 12], [219, 82]]
+            for x, y in points:
+                capture.click('#image', x=x, y=y)
+            self.assertEqual(json.loads(capture.get_text('#points')), [2, points])
+            capture.abort()
+
+        self.assertIsNone(capture.result)
+        self.assertEqual(capture.status()['status'], 'aborted')
 
     def test_round_trip(self) -> None:
-        c = self.client
-        uid = self.open_session()
-        self.assertEqual(c.get_capture_status(uid), CaptureStatus.ONGOING)
-        self.assertEqual(c.interactive_status(uid)['status'], 'ready')
-        self.assertEqual(c.get_url(uid), self.url)
-        html = c.get_html(uid)
-        self.assertIn('Options', html)
-        self.assertEqual(c.get_image(uid, '#preview'), SVG)
-        self.assertEqual(c.get_attribute(uid, '#preview', 'src'), '/image.svg')
-        self.assertTrue(c.screenshot(uid).startswith(b'\x89PNG'))
-        png = c.screenshot_element(uid, '#options')
-        # Browser engines round fractional screenshot edges outwards.
-        width, height = struct.unpack('>II', png[16:24])
-        self.assertIn(width, (168, 169))
-        self.assertIn(height, (68, 69))
-        decision = requests.post(self.url + 'analyze', files={'image': png}, data={'html': html}, timeout=3)
-        decision.raise_for_status()
-        for x, y in decision.json():
-            c.click(uid, '#options', x=x, y=y)
-        c.fill(uid, '#name', 'Hello')
-        c.press(uid, 'End', selector='#name')
-        c.press(uid, 'x')
-        c.check(uid, '#gift')
-        c.hover(uid, 'button')
-        c.click(uid, 'button')
-        c.wait_for_selector(uid, '#result')
-        c.wait_for_url(uid, '**/result?**')
-        self.assertEqual(json.loads(c.get_text(uid, '#result')),
-                         {'extra': ['frame', 'wrap'], 'name': ['Hellox'], 'gift': ['on']})
-        c.finish(uid)
-        result = c.get_capture(uid)
+        started = time.time()
+        with self.session(lifetime=300) as capture:
+            self.assertIsNotNone(capture.expires_at)
+            # The worker caps a requested 300s at this instance's 90s maximum.
+            self.assertGreaterEqual(capture.expires_at or 0, int(started) + 90)
+            self.assertLessEqual(capture.expires_at or 0, int(time.time()) + 90)
+            remaining = capture.remaining_time
+            self.assertFalse(capture.is_expired)
+            self.assertEqual(self.client.get_capture_status(capture.uuid), CaptureStatus.ONGOING)
+            self.assertEqual(capture.status()['status'], 'ready')
+            self.assertEqual(capture.get_url(), self.url)
+            html = capture.get_html()
+            self.assertIn('Options', html)
+            self.assertEqual(capture.get_image('#preview'), SVG)
+            self.assertEqual(capture.get_attribute('#preview', 'src'), '/image.svg')
+            self.assertTrue(capture.screenshot().startswith(b'\x89PNG'))
+            png = capture.screenshot_element('#options')
+            # Browser engines round fractional screenshot edges outwards.
+            width, height = struct.unpack('>II', png[16:24])
+            self.assertIn(width, (168, 169))
+            self.assertIn(height, (68, 69))
+            decision = requests.post(self.url + 'analyze', files={'image': png}, data={'html': html}, timeout=3)
+            decision.raise_for_status()
+            for x, y in decision.json():
+                capture.click('#options', x=x, y=y)
+            capture.fill('#name', 'Hello')
+            capture.press('End', selector='#name')
+            capture.press('x')
+            capture.check('#gift')
+            capture.hover('button')
+            capture.click('button')
+            capture.wait_for_selector('#result')
+            capture.wait_for_url('**/result?**')
+            self.assertEqual(json.loads(capture.get_text('#result')),
+                             {'extra': ['frame', 'wrap'], 'name': ['Hellox'], 'gift': ['on']})
+            self.assertLess(capture.remaining_time or 0, remaining or 0)
+        self.assertTrue(capture.closed)
+        self.assertFalse(capture.is_expired)
+        self.assertEqual(capture.remaining_time, 0)
+        result = capture.result
+        assert result is not None
+        self.assertIs(capture.finish(), result)
         self.assertEqual(result['status'], CaptureStatus.DONE)
         self.assertIn('frame', result['html'] or '')
         self.assertTrue((result['png'] or b'').startswith(b'\x89PNG'))
         self.assertGreaterEqual(len((result['har'] or {})['log']['entries']), 3)
-        self.assertEqual(requests.get(f'{self.api}/capture_result/{uid}', timeout=2).status_code, 403)
+        self.assertEqual(requests.get(f'{self.api}/capture_result/{capture.uuid}', timeout=2).status_code, 403)
         with self.assertRaises(InteractiveError):
-            c.click(uid, '#options')
+            capture.click('#options')
 
     def test_validation_auth_and_duplicates(self) -> None:
-        c = self.client
-        uid = self.open_session()
-        path = f'{self.api}/interactive/{uid}'
+        capture = self.session()
+        capture.wait_until_ready(timeout=20)
+        path = f'{self.api}/interactive/{capture.uuid}'
         for suffix in ('action', 'abort', 'finish'):
             self.assertEqual(requests.post(f'{path}/{suffix}', json={}, timeout=2).status_code, 403)
         self.assertEqual(requests.get(path, timeout=2).status_code, 403)
         for invalid in ({'action': 'click', 'x': 1}, {'action': 'evaluate'}, {'action': 'goto', 'url': 'file:///tmp'}):
-            reply = requests.post(path + '/action', json=invalid, headers=c._session_headers(uid), timeout=2)
+            reply = requests.post(path + '/action', json=invalid, headers=self.client._session_headers(capture.uuid), timeout=2)
             self.assertEqual(reply.status_code, 400)
-        headers = c._session_headers(uid)
+        headers = self.client._session_headers(capture.uuid)
         self.assertEqual(requests.get(path, headers=headers, timeout=2).headers['Cache-Control'], 'no-store')
         with self.assertRaises(ValidationError):
-            c.click(uid, '#gift', x=1)
-        c.click(uid, '#gift', command_id='click-once')
+            capture.click('#gift', x=1)
+        capture.click('#gift', command_id='click-once')
         with self.assertRaises(InteractiveError) as err:
-            c.click(uid, '#gift', command_id='click-once')
+            capture.click('#gift', command_id='click-once')
         self.assertEqual(err.exception.status_code, 409)
-        c.wait_for_selector(uid, '#gift:checked')
+        capture.wait_for_selector('#gift:checked')
         with self.assertRaises(InteractiveError):
-            c.click(uid, '#options', x=500, y=12)
+            capture.click('#options', x=500, y=12)
         with self.assertRaises(InteractiveError) as err:
-            c.wait_for_selector(uid, '#missing', timeout_ms=100)
+            capture.wait_for_selector('#missing', timeout_ms=100)
         self.assertEqual(err.exception.status_code, 504)
-        c.screenshot_element(uid, '#options')
+        capture.screenshot_element('#options')
         with self.assertRaises(InteractiveError):
-            c.click(uid, '#options', x=1, y=1)  # Border is outside the clickable padding box.
-        c.goto(uid, self.url + 'next')
+            capture.click('#options', x=1, y=1)  # Border is outside the clickable padding box.
+        capture.goto(self.url + 'next')
         with self.assertRaises(InteractiveError):
-            c.click(uid, '#options', x=54, y=34)
-        c.reload(uid)
-        c.go_back(uid)
-        self.assertEqual(c.get_url(uid), self.url)
-        c.abort(uid)
-        self.assertIn('aborted', c.get_capture(uid)['error'] or '')
+            capture.click('#options', x=54, y=34)
+        capture.reload()
+        capture.go_back()
+        self.assertEqual(capture.get_url(), self.url)
+        capture.abort()
+        self.assertIn('aborted', self.client.get_capture(capture.uuid)['error'] or '')
 
     def test_two_sessions_and_abort_during_wait(self) -> None:
-        c = self.client
-        first = self.open_session()
-        second = self.open_session()
-        self.assertNotEqual(first, second)
-        wrong_session = requests.get(f'{self.api}/interactive/{first}', headers=c._session_headers(second), timeout=2)
+        first = self.session()
+        second = self.session()
+        first.wait_until_ready(timeout=25)
+        second.wait_until_ready(timeout=25)
+        self.assertNotEqual(first.uuid, second.uuid)
+        wrong_session = requests.get(f'{self.api}/interactive/{first.uuid}',
+                                     headers=self.client._session_headers(second.uuid), timeout=2)
         self.assertEqual(wrong_session.status_code, 403)
         # Both capture slots are busy. Cancellation must not depend on a free worker.
-        queued = c.enqueue(url=self.url, interactive=True)
-        self.assertEqual(c.get_capture_status(queued), CaptureStatus.QUEUED)
-        self.assertEqual(c.abort(queued, timeout=3)['status'], 'aborted')
-        self.assertEqual(c.get_capture_status(queued), CaptureStatus.DONE)
+        queued = self.session()
+        self.assertEqual(self.client.get_capture_status(queued.uuid), CaptureStatus.QUEUED)
+        self.assertIsNone(queued.status().get('expires_at'))
+        self.assertIsNone(queued.remaining_time)
+        queued.abort(timeout=3)
+        self.assertEqual(queued.status()['status'], 'aborted')
+        self.assertEqual(self.client.get_capture_status(queued.uuid), CaptureStatus.DONE)
         with ThreadPoolExecutor() as pool:
-            pending = pool.submit(c.wait_for_selector, first, '#missing', timeout_ms=15000)
-            self.assertEqual(c.get_text(second, 'h1'), 'Options')
-            c.abort(first, timeout=5)
+            pending = pool.submit(first.wait_for_selector, '#missing', timeout_ms=15000)
+            self.assertEqual(second.get_text('h1'), 'Options')
+            first.abort(timeout=5)
             with self.assertRaises(InteractiveError):
                 pending.result(timeout=3)
-        c.abort(second)
+        second.abort()
 
     def test_expiry(self) -> None:
-        c = self.client
-        uid = self.open_session(lifetime=12)
-        for _ in range(130):
-            if c.interactive_status(uid)['status'] == 'expired':
-                break
-            time.sleep(.1)
-        self.assertEqual(c.interactive_status(uid)['status'], 'expired')
-        self.assertIn('expired', c.get_capture(uid)['error'] or '')
+        with self.assertRaisesRegex(InteractiveError, 'expired'):
+            with self.session(lifetime=12) as capture:
+                self.assertGreater(capture.remaining_time or 0, 0)
+                self.assertLessEqual(capture.remaining_time or 0, 12)
+                deadline = capture.expires_at
+                capture.get_html()
+                self.assertEqual(capture.status()['expires_at'], deadline)
+                # The worker must close the page while the caller is idle.
+                time.sleep((capture.remaining_time or 0) + 1.5)
+                self.assertTrue(capture.is_expired)
+                self.assertEqual(capture.remaining_time, 0)
+                for _ in range(50):
+                    if capture.status()['status'] == 'expired':
+                        break
+                    time.sleep(.1)
+                self.assertEqual(capture.status()['status'], 'expired')
+        self.assertIn('expired', self.client.get_capture(capture.uuid)['error'] or '')
+
+    def test_exception_aborts(self) -> None:
+        with self.assertRaisesRegex(ValueError, 'analysis failed'):
+            with self.session() as capture:
+                capture.click('#gift')
+                raise ValueError('analysis failed')
+        self.assertIsNone(capture.result)
+        self.assertEqual(capture.status()['status'], 'aborted')
+        self.assertIn('aborted', self.client.get_capture(capture.uuid)['error'] or '')
+
+    def test_explicit_finish(self) -> None:
+        with self.session() as capture:
+            capture.click('button')
+            capture.wait_for_selector('#result')
+            result = capture.finish()
+            self.assertEqual(result['status'], CaptureStatus.DONE)
+        self.assertIs(capture.result, result)
+        self.assertEqual(capture.status()['status'], 'stopped')
 
 
 if __name__ == '__main__':

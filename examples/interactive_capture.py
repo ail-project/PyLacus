@@ -3,27 +3,28 @@ fields html and image and returns a JSON array of [x, y] pairs in PNG pixels.
 """
 import argparse
 import struct
-from contextlib import suppress
 
 import requests
 
-from pylacus import CaptureResponse, InteractiveError, PyLacus
+from pylacus import CaptureResponse, PyLacus
 
 
 def capture(client: PyLacus, url: str, analysis_url: str, *, selector: str,
             submit: str, result: str) -> CaptureResponse:
-    uid = client.enqueue(url=url, interactive=True, headless=True,
-                         java_script_enabled=False, general_timeout_in_sec=300)
-    try:
-        client.wait_until_ready(uid)
-        html = client.get_html(uid)
-        image = client.screenshot_element(uid, selector)
+    with client.interactive_capture(url=url, java_script_enabled=False,
+                                    general_timeout_in_sec=300) as page:
+        html = page.get_html()
+        image = page.screenshot_element(selector)
         width, height = struct.unpack('>II', image[16:24])
 
         # This HTTP request is made by the calling script. Only share content
         # you are authorized to send to this service.
+        # Leave time for the clicks, form submission and final capture.
+        remaining = page.remaining_time
+        if remaining is None or remaining <= 15:
+            raise TimeoutError('Too little time left to start analysis')
         response = requests.post(analysis_url, data={'html': html},
-                                 files={'image': ('options.png', image, 'image/png')}, timeout=30)
+                                 files={'image': ('options.png', image, 'image/png')}, timeout=min(30, remaining - 15))
         response.raise_for_status()
         points = response.json()
         if not isinstance(points, list) or not points:
@@ -32,15 +33,11 @@ def capture(client: PyLacus, url: str, analysis_url: str, *, selector: str,
             if not (type(x) is int and type(y) is int and 0 <= x < width and 0 <= y < height):
                 raise ValueError('Invalid selection')
         for x, y in points:
-            client.click(uid, selector, x=x, y=y)
-        client.click(uid, submit)
-        client.wait_for_selector(uid, result)
-        client.finish(uid)
-    except BaseException:
-        with suppress(InteractiveError, requests.RequestException):
-            client.abort(uid, wait=False)
-        raise
-    return client.get_capture(uid)
+            page.click(selector, x=x, y=y)
+        page.click(submit)
+        page.wait_for_selector(result)
+    assert page.result is not None
+    return page.result
 
 
 if __name__ == '__main__':

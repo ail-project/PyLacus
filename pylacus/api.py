@@ -20,7 +20,7 @@ from lookyloo_models import (Cookie, CaptureSettings, HttpCredentialsSettings,
                              GeolocationSettings, ViewportSettings, CaptureSettingsError,
                              ProxySettings, StorageStateSettings)
 
-from .interactive import InteractiveClient, InteractiveError
+from .interactive import InteractiveCapture, InteractiveError
 
 BROWSER = Literal['chromium', 'firefox', 'webkit']
 
@@ -114,7 +114,7 @@ class CaptureResponseJson(TypedDict, total=False):
     javascript_context: dict[str, str] | None
 
 
-class PyLacus(InteractiveClient):
+class PyLacus:
 
     def __init__(self, root_url: str, useragent: str | None=None,
                  *, proxies: dict[str, str] | None=None) -> None:
@@ -124,7 +124,7 @@ class PyLacus(InteractiveClient):
         :param useragent: The User Agent used by requests to run the HTTP requests against Lacus, it is *not* passed to the captures.
         :param proxies: The proxies to use to connect to lacus (not the ones given to the capture itself) - More details: https://requests.readthedocs.io/en/latest/user/advanced/#proxies
         '''
-        super().__init__()
+        self._session_tokens: dict[str, str] = {}
         self.root_url = root_url
 
         if not urlparse(self.root_url).scheme:
@@ -151,6 +151,33 @@ class PyLacus(InteractiveClient):
         '''Check if redis is up and running'''
         r = self.session.get(urljoin(self.root_url, 'redis_up'))
         return r.json()
+
+    def _session_headers(self, uuid: str) -> dict[str, str]:
+        token = self._session_tokens.get(uuid)
+        return {'X-Lacus-Session': token} if token else {}
+
+    def interactive_capture(self, *, url: str | None = None,
+                            general_timeout_in_sec: int | None = None,
+                            settings: CaptureSettings | dict[str, Any] | None = None,
+                            **options: Any) -> InteractiveCapture:
+        """Enqueue one live page with the same options as enqueue.
+
+        Use a with block for automatic waiting, finalization and cancellation.
+        The worker limits the lifetime to the smaller of the requested timeout
+        (default 300 seconds) and the configured server maximum.
+        """
+        if settings is not None:
+            if url is not None or options:
+                raise TypeError('Pass settings or individual capture options, not both')
+            # Validate the interactive constraints even for a prebuilt settings object.
+            values = settings.model_dump() if isinstance(settings, CaptureSettings) else dict(settings)
+            if general_timeout_in_sec is not None:
+                values['general_timeout_in_sec'] = general_timeout_in_sec
+            uuid = self.enqueue(settings={**values, 'interactive': True})
+        else:
+            uuid = self.enqueue(url=url, general_timeout_in_sec=general_timeout_in_sec,
+                                interactive=True, **options)
+        return InteractiveCapture(self, uuid)
 
     @overload
     def enqueue(self, *, settings: CaptureSettings | dict[str, Any] | None=None) -> str:
@@ -261,7 +288,8 @@ class PyLacus(InteractiveClient):
                 raise CaptureSettingsError('Invalid settings', e)
         else:
             to_enqueue = settings
-        r = self.session.post(urljoin(self.root_url, 'enqueue'), data=to_enqueue.model_dump_json(exclude_none=True))
+        r = self.session.post(urljoin(self.root_url, 'enqueue'), data=to_enqueue.model_dump_json(exclude_none=True),
+                              timeout=30 if to_enqueue.interactive else None, allow_redirects=not to_enqueue.interactive)
         if to_enqueue.interactive:
             if not r.ok or 'X-Lacus-Session' not in r.headers:
                 raise InteractiveError('Interactive enqueue failed. Check server support, allow_interactive and capture settings.', r.status_code)
@@ -273,7 +301,8 @@ class PyLacus(InteractiveClient):
     def get_capture_status(self, uuid: str) -> CaptureStatus:
         '''Get the status of the capture.'''
         r = self.session.get(urljoin(self.root_url, str(PurePosixPath('capture_status', uuid))),
-                             headers=self._session_headers(uuid), allow_redirects=uuid not in self._session_tokens)
+                             headers=self._session_headers(uuid), allow_redirects=uuid not in self._session_tokens,
+                             timeout=30 if uuid in self._session_tokens else None)
         r.raise_for_status()
         return r.json()
 
@@ -313,7 +342,8 @@ class PyLacus(InteractiveClient):
     def get_capture(self, uuid: str, *, decode: bool=True) -> CaptureResponse | CaptureResponseJson:
         '''Get the the capture, with the screenshot, downloaded, and video file decoded to bytes or base64 encoded.'''
         r = self.session.get(urljoin(self.root_url, str(PurePosixPath('capture_result', uuid))),
-                             headers=self._session_headers(uuid), allow_redirects=uuid not in self._session_tokens)
+                             headers=self._session_headers(uuid), allow_redirects=uuid not in self._session_tokens,
+                             timeout=30 if uuid in self._session_tokens else None)
         r.raise_for_status()
         response: CaptureResponseJson = r.json()
         if not decode:

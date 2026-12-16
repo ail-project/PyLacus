@@ -64,31 +64,86 @@ result = lacus.get_capture(uuid)
 
 ## Control a live page
 
-Use a Lacus instance with `allow_interactive` enabled. Keep the same PyLacus
-instance for the entire capture, including result retrieval. It holds a
-per-session secret in memory. The returned UUID alone cannot control a tab.
+Use a Lacus instance with `allow_interactive` enabled. Call
+`client.interactive_capture(...)` to enqueue a live page. Each
+`InteractiveCapture` owns its browser actions and exposes its ID as
+`capture.uuid`. Keep the same PyLacus client for result retrieval because it
+holds the session secret in memory. Ordinary `client.enqueue(...)` calls
+continue to return a UUID.
 
 ```python
 from pylacus import PyLacus
 
 client = PyLacus("http://127.0.0.1:7100")
-uid = client.enqueue(url="https://example.org/", interactive=True,
-                     java_script_enabled=False, general_timeout_in_sec=300)
-client.wait_until_ready(uid)
-html = client.get_html(uid)
-png = client.screenshot_element(uid, "h1")
-client.finish(uid)
-capture = client.get_capture(uid)
+with client.interactive_capture(url="https://example.org/",
+                                java_script_enabled=False,
+                                general_timeout_in_sec=120) as capture:
+    html = capture.get_html()
+    png = capture.screenshot_element("h1")
+    print(capture.remaining_time)
+
+result = capture.result
 ```
+
+Entering the block waits for the page to be ready. Successful exit, including
+an early `return`, saves the page and stores the decoded response in
+`capture.result`. An exception during startup or inside the block triggers
+an attempt to abort and propagates the original exception. You can also
+explicitly `finish()` or `abort()` inside the block. The context manager
+respects that choice. After an abort, `capture.result` is `None`.
 
 [Complete example with a client-side analysis service](examples/interactive_capture.py).
 The script posts HTML and a PNG to a service you choose. It expects a JSON
 array such as `[[54, 34], [114, 34]]`, clicks the returned points and submits
 the form. Only send content to a service trusted to process it.
 
-| Method after the UUID argument | Result or behavior |
+### Manual control
+
+```python
+capture = client.interactive_capture(url="https://example.org/")
+try:
+    capture.wait_until_ready(timeout=60)
+    html = capture.get_html()
+    result = capture.finish()
+finally:
+    if not capture.closed:
+        capture.abort()
+```
+
+`finish()` returns the decoded response and caches it in `capture.result`.
+Both `finish()` and `abort()` wait by default. Pass `wait=False` to return as
+soon as the request is accepted. After `finish(wait=False)`, call `finish()`
+to wait for the same result. You can also retrieve stored results with
+`client.get_capture(capture.uuid)`.
+
+### Time limits
+
+The worker enforces an absolute lifetime of `general_timeout_in_sec`
+(default 300 seconds), capped by the server's `max_capture_time`. The timer
+starts when the worker takes the job and includes browser startup, time spent
+in your analysis service, and finalization. Sending commands never resets it.
+The worker closes the browser on expiry even if the Python client disconnects.
+Your Python code can still be waiting on an external service, so set a separate
+timeout on that request.
+
+- `capture.expires_at` is the server's Unix deadline in seconds.
+- `capture.remaining_time` estimates seconds left using the client clock.
+  It returns zero once the capture closes.
+- `capture.is_expired` indicates that the live deadline has passed or the
+  server has reported expiry. A successful finish or an abort leaves it false.
+
+The two time values are `None` until `wait_until_ready()`, context entry or
+`status()` receives a worker deadline. Reading these properties makes no
+network requests. Call `capture.status()` for the latest server state.
+The `timeout` on `wait_until_ready()` limits the client's wait for a worker.
+Each action also has a separate `timeout_ms` of 10 seconds by default,
+configurable up to 60 seconds.
+
+### InteractiveCapture methods
+
+| Method | Result or behavior |
 | --- | --- |
-| `interactive_status()`, `wait_until_ready()` | Get state or wait for the initial page |
+| `status()`, `wait_until_ready()` | Get state or wait for the initial page |
 | `get_html()`, `get_url()` | Current DOM or URL |
 | `get_image(selector)` | Browser response bytes or a data URI image, when available |
 | `screenshot()`, `screenshot_element(selector)` | Viewport or element PNG, one pixel per CSS pixel |
@@ -108,14 +163,15 @@ content changes. CSS transforms and resized analysis images require special
 handling. With website JavaScript disabled, native HTML controls still work,
 but JavaScript-only event handlers cannot run.
 
-`finish()` and `abort()` wait for the terminal state by default. Pass
-`wait=False` for asynchronous behavior. The default action timeout is 10 seconds.
-Use `timeout_ms` to override it, up to 60 seconds. Use `client.action(uid,
-"click", selector="#save", command_id="save-once")` to supply a stable ID.
+Use `capture.click("#save", command_id="save-once")` to supply a stable ID.
 The worker rejects repeated IDs. If a timeout occurs after a click, check the
 page before deciding whether another action is appropriate.
 
 ## Local integration tests
+
+Run the client lifecycle tests with
+`.venv/bin/python -m pytest -q tests/test_capture_context.py`.
+They require no running server.
 
 Place `PyLacus`, `lacus`, `LacusCore`, `lookyloo-models` and `valkey` in the
 same parent directory. Install the three Poetry projects with in-project
