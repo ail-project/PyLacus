@@ -20,6 +20,8 @@ from lookyloo_models import (Cookie, CaptureSettings, HttpCredentialsSettings,
                              GeolocationSettings, ViewportSettings, CaptureSettingsError,
                              ProxySettings, StorageStateSettings)
 
+from .interactive import InteractiveClient, InteractiveError
+
 BROWSER = Literal['chromium', 'firefox', 'webkit']
 
 
@@ -112,7 +114,7 @@ class CaptureResponseJson(TypedDict, total=False):
     javascript_context: dict[str, str] | None
 
 
-class PyLacus():
+class PyLacus(InteractiveClient):
 
     def __init__(self, root_url: str, useragent: str | None=None,
                  *, proxies: dict[str, str] | None=None) -> None:
@@ -122,6 +124,7 @@ class PyLacus():
         :param useragent: The User Agent used by requests to run the HTTP requests against Lacus, it is *not* passed to the captures.
         :param proxies: The proxies to use to connect to lacus (not the ones given to the capture itself) - More details: https://requests.readthedocs.io/en/latest/user/advanced/#proxies
         '''
+        super().__init__()
         self.root_url = root_url
 
         if not urlparse(self.root_url).scheme:
@@ -180,6 +183,7 @@ class PyLacus():
                 allow_tracking: bool=False,
                 headless: bool=True,
                 remote_headfull: bool=False,
+                interactive: bool=False,
                 init_script: str | None=None,
                 rendered_hostname_only: bool=True,
                 force: bool=False,
@@ -218,6 +222,7 @@ class PyLacus():
                 allow_tracking: bool=False,
                 headless: bool=True,
                 remote_headfull: bool=False,
+                interactive: bool=False,
                 init_script: str | None=None,
                 rendered_hostname_only: bool=True,
                 force: bool=False,
@@ -244,7 +249,7 @@ class PyLacus():
                         'with_trusted_timestamps': with_trusted_timestamps,
                         'allow_tracking': allow_tracking, 'final_wait': final_wait,
                         'headless': headless, 'remote_headfull': remote_headfull,
-                        'init_script': init_script,
+                        'init_script': init_script, 'interactive': interactive,
                         'max_retries': max_retries, 'force': force,
                         'recapture_interval': recapture_interval,
                         'priority': priority, 'uuid': uuid
@@ -257,11 +262,19 @@ class PyLacus():
         else:
             to_enqueue = settings
         r = self.session.post(urljoin(self.root_url, 'enqueue'), data=to_enqueue.model_dump_json(exclude_none=True))
+        if to_enqueue.interactive:
+            if not r.ok or 'X-Lacus-Session' not in r.headers:
+                raise InteractiveError('Interactive enqueue failed. Check server support, allow_interactive and capture settings.', r.status_code)
+            capture_id: str = r.json()
+            self._session_tokens[capture_id] = r.headers['X-Lacus-Session']
+            return capture_id
         return r.json()
 
     def get_capture_status(self, uuid: str) -> CaptureStatus:
         '''Get the status of the capture.'''
-        r = self.session.get(urljoin(self.root_url, str(PurePosixPath('capture_status', uuid))))
+        r = self.session.get(urljoin(self.root_url, str(PurePosixPath('capture_status', uuid))),
+                             headers=self._session_headers(uuid), allow_redirects=uuid not in self._session_tokens)
+        r.raise_for_status()
         return r.json()
 
     def get_remote_headed_session(self, uuid: str) -> RemoteHeadedSessionResponse:
@@ -299,7 +312,9 @@ class PyLacus():
 
     def get_capture(self, uuid: str, *, decode: bool=True) -> CaptureResponse | CaptureResponseJson:
         '''Get the the capture, with the screenshot, downloaded, and video file decoded to bytes or base64 encoded.'''
-        r = self.session.get(urljoin(self.root_url, str(PurePosixPath('capture_result', uuid))))
+        r = self.session.get(urljoin(self.root_url, str(PurePosixPath('capture_result', uuid))),
+                             headers=self._session_headers(uuid), allow_redirects=uuid not in self._session_tokens)
+        r.raise_for_status()
         response: CaptureResponseJson = r.json()
         if not decode:
             return response

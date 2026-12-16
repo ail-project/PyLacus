@@ -6,11 +6,15 @@ import sys
 
 from typing import Any
 
+from lookyloo_models import CaptureSettings
+
+from .interactive import InteractiveError
 from .api import PyLacus, CaptureStatus, SessionStatus, CaptureResponse, CaptureResponseJson, RemoteHeadedSessionResponse  # noqa
 
 
 __all__ = [
     'PyLacus',
+    'InteractiveError',
     'CaptureStatus',
     'SessionStatus',
     'CaptureResponse',
