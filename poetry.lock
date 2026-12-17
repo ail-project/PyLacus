@@ -669,7 +669,7 @@ optional = false
 python-versions = ">=3.11, <4"
 groups = ["main"]
 files = []
-develop = true
+develop = false
 
 [package.dependencies]
 dateparser = ">=1.5"
@@ -680,8 +680,10 @@ pydantic-extra-types = ">=2.11"
 ua-parser = {version = ">=1.0", extras = ["regex"]}
 
 [package.source]
-type = "directory"
-url = "../lookyloo-models"
+type = "git"
+url = "https://github.com/Terrtia/lookyloo-models.git"
+reference = "3ca29db12b5b6b42ab5b1e1e3b1f020174886906"
+resolved_reference = "3ca29db12b5b6b42ab5b1e1e3b1f020174886906"
 
 [[package]]
 name = "markupsafe"
@@ -1853,4 +1855,4 @@ docs = ["sphinx"]
 [metadata]
 lock-version = "2.1"
 python-versions = ">=3.11,<3.16"
-content-hash = "02136743f5803e9f5a62935d5d9663e0b524d5000cc7a15d60ef63a4b42fc81a"
+content-hash = "c0c7bc144bd7f4863e03c77046068b0e522501d7ce9d1152ba0dbb8d2043ba03"
