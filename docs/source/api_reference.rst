@@ -12,3 +12,9 @@ PyLacus
 
 .. autoclass:: PyLacus
    :members:
+
+InteractiveCapture
+------------------
+
+.. autoclass:: InteractiveCapture
+   :members:
